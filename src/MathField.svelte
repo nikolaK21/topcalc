@@ -28,9 +28,9 @@
   let anchor = $state(0);
   let local = $state("");
   let sent = "";
-  let autoAt: number[] = [];
+  let autoAt = $state<number[]>([]);
 
-  const rendered = $derived(local ? renderMath(local) : "");
+  const rendered = $derived(local ? renderMath(local, autoAt) : "");
 
   $effect(() => {
     if (value === sent || value === local) return;
@@ -88,11 +88,14 @@
     const start = Math.min(anchor, caret);
     const end = Math.max(anchor, caret);
     if (start === end && text.length === 1) {
-      const paired = closePair(local, start, text);
+      const paired = closePair(local, start, text, autoAt);
       if (paired) {
         const expanded = expandTemplate(paired.text, paired.caret);
         if (expanded) autoAt = [];
-        else revise(start, 0, paired.text.length - local.length, paired.autoCloser);
+        else {
+          revise(start, 0, paired.text.length - local.length, paired.autoCloser);
+          if (paired.solidify != null) autoAt = autoAt.filter((index) => index !== paired.solidify);
+        }
         write(expanded?.text ?? paired.text, expanded?.caret ?? paired.caret);
         return;
       }
@@ -374,5 +377,8 @@
   .field :global(.closer) {
     font-size: 0;
     line-height: 0;
+  }
+  .field :global(.ghost) {
+    color: #8b93a7;
   }
 </style>

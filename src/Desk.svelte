@@ -3,6 +3,8 @@
   import { listen } from "@tauri-apps/api/event";
   import Graph from "./Graph.svelte";
   import MathField from "./MathField.svelte";
+  import PeriodicTable from "./Periodic.svelte";
+  import type { ElementInfo } from "./lib/elements";
   import { evalGraph, inTauri, runQuery, takeDeskLines } from "./lib/api";
   import {
     applyFunctions,
@@ -57,6 +59,7 @@
   let picking = $state(false);
   let menuFor = $state<number | null>(null);
   let toolsOpen = $state(false);
+  let tableOpen = $state(false);
   const tokens = new Map<number, number>();
 
   function storedMode(): NumberMode {
@@ -456,6 +459,18 @@
     if (menuFor === id) menuFor = null;
   }
 
+  function insertMass(element: ElementInfo) {
+    const tokenText = String(element.mass);
+    const current =
+      lines.find((line) => line.id === menuFor && line.kind === "expr") ??
+      lines.find((line) => line.kind === "expr" && line.text.trim() === "") ??
+      [...lines].reverse().find((line) => line.kind === "expr");
+    if (!current) return;
+    const text = current.text.trim() ? `${current.text}${tokenText}` : tokenText;
+    setLine(current.id, { text });
+    menuFor = current.id;
+  }
+
   function addNote() {
     const created = blankLine();
     created.kind = "note";
@@ -530,15 +545,19 @@
   <aside>
     <header>
       <strong>Algebra</strong>
-      <button type="button" class="plus" aria-expanded={toolsOpen} aria-label="Add" onclick={() => (toolsOpen = !toolsOpen)}>+</button>
-      {#if toolsOpen}
-        <div class="plus-menu">
-          <button type="button" onclick={() => { insertAfter(lines.length - 1, blankLine()); toolsOpen = false; }}>Expression</button>
-          <button type="button" onclick={() => { addTable(); toolsOpen = false; }}>Table</button>
-          <button type="button" onclick={() => { addNote(); toolsOpen = false; }}>Text</button>
-          <button type="button" class:on={picking} onclick={() => { picking = !picking; toolsOpen = false; }}>Point</button>
-        </div>
-      {/if}
+      <div class="head-actions">
+        <button type="button" class="plus pt" class:on={tableOpen} aria-pressed={tableOpen} title="Periodic table" onclick={() => (tableOpen = !tableOpen)}>Pt</button>
+        <button type="button" class="plus" aria-expanded={toolsOpen} aria-label="Add" onclick={() => (toolsOpen = !toolsOpen)}>+</button>
+        {#if toolsOpen}
+          <div class="plus-menu">
+            <button type="button" onclick={() => { insertAfter(lines.length - 1, blankLine()); toolsOpen = false; }}>Expression</button>
+            <button type="button" onclick={() => { addTable(); toolsOpen = false; }}>Table</button>
+            <button type="button" onclick={() => { addNote(); toolsOpen = false; }}>Text</button>
+            <button type="button" class:on={picking} onclick={() => { picking = !picking; toolsOpen = false; }}>Point</button>
+            <button type="button" onclick={() => { tableOpen = !tableOpen; toolsOpen = false; }}>Periodic table</button>
+          </div>
+        {/if}
+      </div>
     </header>
     <div class="lines">
       {#each lines as line, index (line.id)}
@@ -664,6 +683,11 @@
     </div>
   </aside>
   <div class="stage">
+    {#if tableOpen}
+      <div class="elements">
+        <PeriodicTable onInsert={insertMass} />
+      </div>
+    {/if}
     <Graph
       {series}
       {markers}
@@ -725,9 +749,20 @@
     line-height: 1;
     cursor: pointer;
   }
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    position: relative;
+  }
   .plus:hover,
-  .plus[aria-expanded="true"] {
+  .plus[aria-expanded="true"],
+  .plus.on {
     background: rgba(255, 255, 255, 0.06);
+  }
+  .plus.pt {
+    font-size: 13px;
+    font-weight: 650;
   }
   .plus-menu {
     position: absolute;
@@ -891,5 +926,26 @@
     flex: 1;
     min-width: 0;
     min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .elements {
+    flex: none;
+    height: 52%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .elements :global(.table) {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+  }
+  .stage :global(.graph.fill) {
+    flex: 1;
+    min-height: 0;
+    height: auto;
   }
 </style>

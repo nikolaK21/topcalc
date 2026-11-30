@@ -19,7 +19,9 @@
     suspendHotkey,
   } from "./lib/api";
   import { deskExpression, wantsDesk } from "./lib/desk";
-  import { abandonEmpty, closePair, erasePair, expandTemplate, mathGroups, spliceTemplate } from "./lib/mathpad";
+  import { abandonEmpty, closePair, erasePair, expandTemplate, mathGroups, paintGhosts, spliceTemplate } from "./lib/mathpad";
+  import PeriodicTable from "./Periodic.svelte";
+  import { type ElementInfo } from "./lib/elements";
   import {
     ANCHOR_OPTIONS,
     THEME_OPTIONS,
@@ -82,10 +84,11 @@
     const list = Math.min(rows.length, 8) * 46;
     const shell = output || shellHint ? 148 : 0;
     const settings = settingsBlock();
-    const keys = keysOpen ? 124 : 0;
+    const keys = keysOpen ? 148 : 0;
     const graph = graphOpen && math ? 360 : 0;
+    const table = showTable ? 520 : 0;
     const err = error ? 28 : 0;
-    return Math.min(980, 64 + hint + pods + list + shell + settings + keys + graph + err);
+    return Math.min(980, 64 + hint + pods + list + shell + settings + keys + graph + table + err);
   }
 
   const shownColors = $derived(
@@ -100,7 +103,7 @@
 
   $effect(() => {
     const height = desiredHeight();
-    const width = graphOpen ? 760 : 640;
+    const width = showTable ? 760 : graphOpen ? 760 : 640;
     const anchor = lookReady ? shownAnchor : "";
     const x = clampPercent(shownX);
     const y = clampPercent(shownY);
@@ -162,12 +165,21 @@
     if (/^[a-zA-Z]:/.test(text) || /^[~\\/]/.test(text)) return false;
     return (
       /[0-9+\-*/^=]/.test(text) ||
-      /^(pi|e|x|sin|cos|tan|sqrt|ln|log|abs|arc|sinh|cosh|tanh|sec|csc|cot|floor|ceil|sum|prod|lim|fact)\b/i.test(text) ||
+      /^(pi|e|x|sin|cos|tan|sqrt|ln|log|abs|arc|sinh|cosh|tanh|sec|csc|cot|floor|ceil|sum|prod|lim|fact|ncr|npr|gcd|lcm|mod|min|max|int)\b/i.test(text) ||
       /^y\s*=/i.test(text)
     );
   }
 
   function schedule(text: string) {
+    if (/^(periodic|elements|periodic table|ptable|periodictable)$/i.test(text.trim())) {
+      if (timer) clearTimeout(timer);
+      mode = "periodic";
+      rows = [];
+      math = null;
+      error = "";
+      selected = 0;
+      return;
+    }
     const my = ++token;
     if (timer) clearTimeout(timer);
     const wait = immediate(text) ? 0 : 80;
@@ -183,8 +195,12 @@
     requestAnimationFrame(apply);
   }
 
-  let autoAt: number[] = [];
+  let autoAt = $state<number[]>([]);
   let typed = "";
+  let tableOpen = $state(false);
+
+  const periodicQuery = $derived(/^(periodic|elements|periodic table|ptable|periodictable)$/i.test(query.trim()));
+  const showTable = $derived(tableOpen || periodicQuery);
 
   function revise(at: number, removed: number, added: number, extra?: number) {
     autoAt = autoAt.filter((index) => index < at || index >= at + removed);
@@ -215,10 +231,11 @@
       return;
     }
     if (event.key.length !== 1 || start !== end) return;
-    const paired = closePair(query, start, event.key);
+    const paired = closePair(query, start, event.key, autoAt);
     if (!paired) return;
     event.preventDefault();
     revise(start, end - start, paired.text.length - (query.length - (end - start)), paired.autoCloser);
+    if (paired.solidify != null) autoAt = autoAt.filter((index) => index !== paired.solidify);
     applyTyped(paired.text, paired.caret);
   }
 
@@ -251,6 +268,19 @@
     query = next.text;
     typed = next.text;
     placeCaret(next.caret);
+    schedule(query);
+  }
+
+  function insertMass(element: ElementInfo) {
+    const tokenText = String(element.mass);
+    const command = /^(periodic|elements|periodic table|ptable|periodictable)$/i.test(query.trim());
+    const start = command ? 0 : inputEl?.selectionStart ?? query.length;
+    const end = command ? query.length : inputEl?.selectionEnd ?? start;
+    query = query.slice(0, start) + tokenText + query.slice(end);
+    typed = query;
+    autoAt = [];
+    inputEl?.focus();
+    placeCaret(start + tokenText.length);
     schedule(query);
   }
 
@@ -595,20 +625,26 @@
 
 <div class="panel" style={panelStyle}>
   <div class="input-row">
-    <input
-      bind:this={inputEl}
-      bind:value={query}
-      onkeydown={onQueryKey}
-      oninput={onQueryInput}
-      onblur={onQueryBlur}
-      placeholder="TopCalc"
-      spellcheck="false"
-      autocomplete="off"
-      autocapitalize="off"
-      aria-label="TopCalc query"
-      aria-controls="results"
-      aria-activedescendant={rows[selected]?.id}
-    />
+    <div class="query">
+      {#if autoAt.length > 0}
+        <div class="mirror" aria-hidden="true">{@html paintGhosts(query, autoAt)}</div>
+      {/if}
+      <input
+        bind:this={inputEl}
+        bind:value={query}
+        class:ghosting={autoAt.length > 0}
+        onkeydown={onQueryKey}
+        oninput={onQueryInput}
+        onblur={onQueryBlur}
+        placeholder="TopCalc"
+        spellcheck="false"
+        autocomplete="off"
+        autocapitalize="off"
+        aria-label="TopCalc query"
+        aria-controls="results"
+        aria-activedescendant={rows[selected]?.id}
+      />
+    </div>
     <button
       type="button"
       class="gear"
@@ -617,8 +653,22 @@
       aria-pressed={keysOpen}
       onclick={() => {
         keysOpen = !keysOpen;
-        if (keysOpen) settingsOpen = false;
+        if (keysOpen) {
+          settingsOpen = false;
+          tableOpen = false;
+        }
       }}>∑</button
+    >
+    <button
+      type="button"
+      class="gear"
+      class:on={showTable}
+      title="Periodic table"
+      aria-pressed={showTable}
+      onclick={() => {
+        tableOpen = !showTable;
+        if (tableOpen) settingsOpen = false;
+      }}>Pt</button
     >
     <button type="button" class="gear" title="Settings (Ctrl+,)" onclick={() => void toggleSettings()}
       >⚙</button
@@ -659,7 +709,7 @@
   {/if}
 
   {#if mode === "empty" && !settingsOpen}
-    <p class="hint">sinx · arcsin · sum · lim · sleep · ∑ keyboard · d/dx · &gt; shell</p>
+    <p class="hint">sinx · nCr · int · periodic · ∑ keyboard · d/dx · &gt; shell</p>
   {/if}
 
   {#if math}
@@ -805,6 +855,10 @@
     </form>
   {/if}
 
+  {#if showTable}
+    <PeriodicTable onInsert={insertMass} />
+  {/if}
+
   {#if graphOpen && math}
     <Graph series={math.series} markers={math.markers} frame={math.frame} ink={shownColors} />
   {/if}
@@ -835,6 +889,25 @@
     align-items: center;
     padding: 4px 8px 4px 4px;
   }
+  .query {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+  .mirror {
+    position: absolute;
+    inset: 0;
+    padding: 12px 14px;
+    font-size: 18px;
+    line-height: 24px;
+    white-space: pre;
+    overflow: hidden;
+    pointer-events: none;
+    color: var(--text, #f3f4f6);
+  }
+  .mirror :global(.ghost) {
+    color: var(--muted, #8b93a7);
+  }
   input {
     width: 100%;
     background: transparent;
@@ -842,8 +915,12 @@
     outline: 0;
     padding: 12px 14px;
     font-size: 18px;
+    line-height: 24px;
     caret-color: var(--accent, #6ea8fe);
     color: var(--text, #f3f4f6);
+  }
+  input.ghosting {
+    color: transparent;
   }
   .gear {
     border: 0;

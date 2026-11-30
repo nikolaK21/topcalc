@@ -216,11 +216,7 @@ fn classify_on(input: &str, os: OsKind) -> Class {
     if math::looks_like_math(trimmed) {
         match math::parse_math_input(trimmed) {
             Ok(pieces) if !pieces.is_empty() => return Class::Math(pieces),
-            Err(err)
-                if trimmed.starts_with('=') || has_equation_sign(trimmed) || trimmed.contains("_{") =>
-            {
-                return Class::MathError(err);
-            }
+            Err(err) if keep_as_math(trimmed) => return Class::MathError(err),
             _ => {}
         }
     }
@@ -397,6 +393,20 @@ fn shell_split(input: &str) -> Option<(char, String)> {
     Some((prefix, chars.as_str().trim().to_string()))
 }
 
+fn keep_as_math(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    lower.starts_with('=')
+        || has_equation_sign(input)
+        || input.contains("_{")
+        || input.contains(',')
+        || lower.contains("int")
+        || lower.contains("d/dx")
+        || lower.contains("ncr")
+        || lower.contains("npr")
+        || lower.contains("derivative")
+        || lower.contains("integral")
+}
+
 fn has_equation_sign(input: &str) -> bool {
     let mut depth = 0i32;
     for ch in input.chars() {
@@ -480,18 +490,26 @@ fn shell_response(flavor: ShellFlavor, command: String, host: &HostCaps) -> Quer
     }
 }
 
+fn shown_constant(piece: &MathPiece, value: f64) -> String {
+    let plain = piece.result_plain.trim();
+    if plain.len() > 15 && plain.chars().all(|ch| ch.is_ascii_digit()) {
+        return plain.to_string();
+    }
+    format_number(value)
+}
+
 fn math_response(pieces: Vec<MathPiece>) -> QueryResponse {
     let auto_graph = pieces.iter().any(|piece| piece.uses_x);
     let constants: Vec<_> = pieces.iter().filter(|piece| piece.value.is_some()).collect();
     let large_value = if constants.len() == 1 {
-        constants[0].value.map(format_number)
+        constants[0].value.map(|value| shown_constant(constants[0], value))
     } else {
         None
     };
     let mut rows = Vec::new();
     for piece in &pieces {
         if let Some(value) = piece.value {
-            let value = format_number(value);
+            let value = shown_constant(piece, value);
             rows.push(Row {
                 id: String::new(),
                 kind: "Calculate".into(),
@@ -809,6 +827,18 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(classify_on("=2+", OsKind::Windows), Class::MathError(_)));
+        match classify_on("int(sin^4(x))dx", OsKind::Windows) {
+            Class::Math(pieces) => assert_eq!(pieces[0].result_label, "Integral"),
+            other => panic!("{other:?}"),
+        }
+        match classify_on("int(x^(e^2x))", OsKind::Windows) {
+            Class::Math(pieces) => assert!(pieces[0].uses_x),
+            other => panic!("{other:?}"),
+        }
+        match classify_on("nCr(5,2)", OsKind::Windows) {
+            Class::Math(pieces) => assert_eq!(pieces[0].value.unwrap() as i64, 10),
+            other => panic!("{other:?}"),
+        }
         for sample in ["c:", "d:\\", "e:", "c:\\Windows", "~", "/usr/bin"] {
             assert!(
                 matches!(classify_on(sample, OsKind::Windows), Class::Path(_)),

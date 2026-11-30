@@ -135,37 +135,51 @@ function parseAtom(source: string, index: number): { piece: Piece; to: number } 
   return null;
 }
 
-function html(piece: Piece): string {
-  if (piece.kind === "text") {
-    const shown = piece.text.length > 0 ? escapeHtml(piece.text) : "&#8203;";
-    return `<span data-from="${piece.from}" data-to="${piece.to}">${shown}</span>`;
-  }
+function html(piece: Piece, ghosts: Set<number>): string {
+  if (piece.kind === "text") return textHtml(piece.from, piece.to, piece.text, ghosts);
   if (piece.kind === "sup" || piece.kind === "sub") {
     const tag = piece.kind === "sup" ? "sup" : "sub";
     const slot = piece.to - piece.from > 1 ? piece.to - 1 : piece.to;
-    const inner = piece.body.length > 0 ? piece.body.map(html).join("") : `<span data-from="${slot}" data-to="${slot}">&#8203;</span>`;
+    const inner = piece.body.length > 0 ? piece.body.map((part) => html(part, ghosts)).join("") : `<span data-from="${slot}" data-to="${slot}">&#8203;</span>`;
     return `<${tag}>${inner}</${tag}>`;
   }
-  if (piece.kind === "row") return piece.body.map(html).join("");
+  if (piece.kind === "row") return piece.body.map((part) => html(part, ghosts)).join("");
   if (piece.kind === "scripts") {
-    const scripts = `${piece.sup ? html(piece.sup) : ""}${piece.sub ? html(piece.sub) : ""}`;
-    if (piece.sup && piece.sub) return `${html(piece.base)}<span class="scripts">${scripts}</span>`;
-    return `${html(piece.base)}${scripts}`;
+    const scripts = `${piece.sup ? html(piece.sup, ghosts) : ""}${piece.sub ? html(piece.sub, ghosts) : ""}`;
+    if (piece.sup && piece.sub) return `${html(piece.base, ghosts)}<span class="scripts">${scripts}</span>`;
+    return `${html(piece.base, ghosts)}${scripts}`;
   }
   if (piece.kind === "frac") {
     const den = piece.den.kind === "text" && piece.den.text === ""
       ? `<span data-from="${piece.to}" data-to="${piece.to}">&#8203;</span>`
-      : html(piece.den);
-    return `<span class="frac"><span class="num">${html(piece.num)}</span><span class="den">${den}</span></span>`;
+      : html(piece.den, ghosts);
+    return `<span class="frac"><span class="num">${html(piece.num, ghosts)}</span><span class="den">${den}</span></span>`;
   }
   if (piece.kind === "sqrt") {
-    const body = piece.body.map(html).join("");
-    const close = piece.close ? `<span class="closer">${html(piece.close)}</span>` : "";
+    const body = piece.body.map((part) => html(part, ghosts)).join("");
+    const close = piece.close ? `<span class="closer">${html(piece.close, ghosts)}</span>` : "";
     return `<span class="sqrt"><span class="radical" data-from="${piece.from}" data-to="${piece.openTo}">√</span><span class="root">${body}</span></span>${close}`;
   }
   return "";
 }
 
-export function renderMath(source: string): string {
-  return parseSeq(source, 0, "").pieces.map(html).join("");
+function textHtml(from: number, to: number, text: string, ghosts: Set<number>): string {
+  if (text.length === 0) return `<span data-from="${from}" data-to="${to}">&#8203;</span>`;
+  let html = "";
+  let index = 0;
+  while (index < text.length) {
+    const ghost = ghosts.has(from + index);
+    let end = index + 1;
+    while (end < text.length && ghosts.has(from + end) === ghost) end += 1;
+    const shown = escapeHtml(text.slice(index, end));
+    const cls = ghost ? ` class="ghost"` : "";
+    html += `<span${cls} data-from="${from + index}" data-to="${from + end}">${shown}</span>`;
+    index = end;
+  }
+  return html;
+}
+
+export function renderMath(source: string, ghosts: number[] = []): string {
+  const marks = new Set(ghosts);
+  return parseSeq(source, 0, "").pieces.map((piece) => html(piece, marks)).join("");
 }

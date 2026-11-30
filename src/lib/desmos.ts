@@ -32,6 +32,7 @@ const RESERVED = new Set([
   "sinh", "cosh", "tanh", "sech", "csch", "coth", "asinh", "acosh", "atanh",
   "sqrt", "abs", "ln", "log", "log10", "log2", "floor", "ceil", "ceiling", "round", "sign",
   "fact", "factorial", "gamma", "sum", "prod", "product", "lim", "limit", "exp", "i", "int", "integral",
+  "ncr", "npr", "choose", "binom", "min", "max", "gcd", "lcm", "mod", "atan2", "nintegrate",
 ]);
 
 function stripLead(text: string): string {

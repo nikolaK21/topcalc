@@ -81,6 +81,11 @@ export const mathGroups: MathGroup[] = [
       call("sign"),
       key("n!", "(|)!", "Factorial"),
       call("gamma"),
+      key("nCr", "nCr(|,)", "Combinations"),
+      key("nPr", "nPr(|,)", "Permutations"),
+      key("gcd", "gcd(|,)", "Greatest common divisor"),
+      key("lcm", "lcm(|,)", "Least common multiple"),
+      key("mod", "mod(|,)", "Remainder"),
     ],
   },
   {
@@ -111,10 +116,13 @@ export function closePair(
   text: string,
   caret: number,
   key: string,
-): { text: string; caret: number; autoCloser?: number } | null {
+  ghosts: number[] = [],
+): { text: string; caret: number; autoCloser?: number; solidify?: number } | null {
   const trimmed = text.trimStart();
   if (trimmed.startsWith(">") || trimmed.startsWith("$")) return null;
   if (key === ")" || key === "}") {
+    const ghost = ghostToClose(text, caret, key, ghosts);
+    if (ghost != null) return { text, caret: ghost + 1, solidify: ghost };
     if (text[caret] === key) return { text, caret: caret + 1 };
     return null;
   }
@@ -125,6 +133,47 @@ export function closePair(
     caret: caret + 1,
     autoCloser: caret + 1,
   };
+}
+
+function ghostToClose(text: string, caret: number, key: string, ghosts: number[]): number | null {
+  let best: number | null = null;
+  let bestSpan = Number.POSITIVE_INFINITY;
+  for (const ghost of ghosts) {
+    if (text[ghost] !== key || ghost < caret) continue;
+    const open = owningOpen(text, ghost);
+    if (open == null || caret <= open || caret > ghost) continue;
+    const span = ghost - open;
+    if (span < bestSpan) {
+      best = ghost;
+      bestSpan = span;
+    }
+  }
+  return best;
+}
+
+function owningOpen(text: string, ghost: number): number | null {
+  const open = text[ghost] === ")" ? "(" : "{";
+  const close = text[ghost];
+  let depth = 0;
+  for (let index = ghost; index >= 0; index -= 1) {
+    const ch = text[index];
+    if (ch === close) depth += 1;
+    else if (ch === open) {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return null;
+}
+
+export function paintGhosts(text: string, ghosts: number[]): string {
+  const marks = new Set(ghosts);
+  let html = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index].replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    html += marks.has(index) ? `<span class="ghost">${ch}</span>` : ch;
+  }
+  return html;
 }
 
 export function abandonEmpty(text: string, closers: number[], caret: number): { text: string; caret: number } {

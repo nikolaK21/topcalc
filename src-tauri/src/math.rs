@@ -96,6 +96,50 @@ const FUNC_NAMES: &[(&str, Func)] = &[
     ("log", Func::Ln),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bin {
+    Ncr,
+    Npr,
+    Min,
+    Max,
+    Gcd,
+    Lcm,
+    Mod,
+    Atan2,
+}
+
+const BIN_NAMES: &[(&str, Bin)] = &[
+    ("atan2", Bin::Atan2),
+    ("choose", Bin::Ncr),
+    ("binom", Bin::Ncr),
+    ("ncr", Bin::Ncr),
+    ("npr", Bin::Npr),
+    ("gcd", Bin::Gcd),
+    ("lcm", Bin::Lcm),
+    ("min", Bin::Min),
+    ("max", Bin::Max),
+    ("mod", Bin::Mod),
+];
+
+fn bin_from_name(name: &str) -> Option<Bin> {
+    BIN_NAMES.iter().find(|(entry, _)| *entry == name).map(|(_, func)| *func)
+}
+
+impl Bin {
+    fn source_name(self) -> &'static str {
+        match self {
+            Bin::Ncr => "nCr",
+            Bin::Npr => "nPr",
+            Bin::Min => "min",
+            Bin::Max => "max",
+            Bin::Gcd => "gcd",
+            Bin::Lcm => "lcm",
+            Bin::Mod => "mod",
+            Bin::Atan2 => "atan2",
+        }
+    }
+}
+
 impl Func {
     fn from_name(name: &str) -> Option<Self> {
         FUNC_NAMES.iter().find(|(entry, _)| *entry == name).map(|(_, func)| *func)
@@ -197,6 +241,13 @@ pub enum Expr {
     Div(Box<Expr>, Box<Expr>),
     Pow(Box<Expr>, Box<Expr>),
     Call(Func, Box<Expr>),
+    Call2(Bin, Box<Expr>, Box<Expr>),
+    /// ∫_lower^upper body dx, with `x` inside `body` bound by the integral.
+    NInt {
+        body: Box<Expr>,
+        lower: Box<Expr>,
+        upper: Box<Expr>,
+    },
     Index(String),
     Sum {
         var: String,
@@ -223,6 +274,8 @@ impl Expr {
             Expr::Num(_) | Expr::Index(_) => false,
             Expr::Var => true,
             Expr::Neg(inner) | Expr::Call(_, inner) => inner.uses_x(),
+            Expr::Call2(_, a, b) => a.uses_x() || b.uses_x(),
+            Expr::NInt { lower, upper, .. } => lower.uses_x() || upper.uses_x(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
@@ -380,15 +433,17 @@ fn split_equation(input: &str) -> Option<(String, String)> {
 }
 
 fn value_piece(label: String, expr: &Expr) -> MathPiece {
+    let exact = exact_integer_text(expr);
     let value = eval(expr, None).unwrap_or(f64::NAN);
-    let result = number_latex(value);
+    let result_plain = exact.clone().unwrap_or_else(|| format_number(value));
+    let result = exact.unwrap_or_else(|| number_latex(value));
     MathPiece {
         expression: label.clone(),
         latex: latex_expr(expr),
         uses_x: false,
         value: Some(value),
         result_label: "Result".into(),
-        result_plain: format_number(value),
+        result_plain,
         result_latex: result,
         note: None,
         plots: Vec::new(),
@@ -666,8 +721,9 @@ fn is_known_name(name: &str, bounds: &[String]) -> bool {
     }
     matches!(
         name,
-        "x" | "pi" | "e" | "exp" | "i" | "inf" | "infinity" | "oo" | "theta" | "sum" | "prod" | "product" | "lim" | "limit" | "int" | "integral"
-    )     || Func::from_name(name).is_some()
+        "x" | "pi" | "e" | "exp" | "i" | "inf" | "infinity" | "oo" | "theta" | "sum" | "prod" | "product" | "lim" | "limit" | "int" | "integral" | "nintegrate"
+    ) || Func::from_name(name).is_some()
+        || bin_from_name(name).is_some()
 }
 
 fn parse_derivative_body(input: &str) -> Result<Option<(u32, String)>, String> {
@@ -946,8 +1002,12 @@ fn calculus_derivative(label: &str, body: &str, order: u32, side: YSide) -> Resu
 
 fn calculus_integral(label: &str, body: &str, side: YSide) -> Result<MathPiece, String> {
     let expr = parse_expression(body)?;
-    let integrated = simplify(integrate(&expr)?);
-    Ok(finish_calculus(label, &expr, &integrated, true, 1, side, None))
+    let integrated = antiderivative(&expr);
+    let mut piece = finish_calculus(label, &expr, &integrated, true, 1, side, None);
+    if matches!(integrated, Expr::NInt { .. }) {
+        piece.note = Some("Numerical antiderivative from 0 to x. The constant is 0.".into());
+    }
+    Ok(piece)
 }
 
 fn calculus_definite(
@@ -958,13 +1018,11 @@ fn calculus_definite(
     side: YSide,
 ) -> Result<MathPiece, String> {
     let expr = parse_expression(body)?;
-    let integrated = simplify(integrate(&expr)?);
+    let integrated = antiderivative(&expr);
     let low = eval_bound(lower)?;
     let high = eval_bound(upper)?;
-    let value = eval(&integrated, Some(high))? - eval(&integrated, Some(low))?;
-    if !value.is_finite() {
-        return Err("That definite integral is undefined".into());
-    }
+    let value = definite_value(&expr, &integrated, low, high)?;
+    let numeric = matches!(integrated, Expr::NInt { .. });
     let mut piece = finish_calculus(label, &expr, &expr, true, 1, side, Some((lower, upper, value)));
     piece.expression = expr_to_source(&expr);
     if let Some(plot) = piece.plots.first_mut() {
@@ -978,7 +1036,13 @@ fn calculus_definite(
     } else {
         format!("y = {}", number_latex(value))
     };
-    piece.note = Some("Definite integral.".into());
+    piece.note = Some(
+        if numeric {
+            "Numerical definite integral.".into()
+        } else {
+            "Definite integral.".into()
+        },
+    );
     Ok(piece)
 }
 
@@ -1140,6 +1204,18 @@ fn differentiate(expr: &Expr) -> Expr {
             Expr::Mul(Box::new(expr.clone()), Box::new(extra))
         }
         Expr::Call(func, arg) => differentiate_call(*func, arg, differentiate(arg)),
+        Expr::Call2(func, left, right) => differentiate_bin(*func, left, right),
+        Expr::NInt { body, lower, upper } => {
+            let high = Expr::Mul(
+                Box::new(subst_x(body, upper)),
+                Box::new(differentiate(upper)),
+            );
+            let low = Expr::Mul(
+                Box::new(subst_x(body, lower)),
+                Box::new(differentiate(lower)),
+            );
+            Expr::Sub(Box::new(high), Box::new(low))
+        }
         Expr::Index(_) => Expr::Num(0.0),
         Expr::Sum { var, lower, upper, body } => Expr::Sum {
             var: var.clone(),
@@ -1334,8 +1410,570 @@ fn integrate(expr: &Expr) -> Result<Expr, String> {
                 Box::new(Expr::Num(slope)),
             ))
         }
+        Expr::Call(Func::Tan, arg) => {
+            let (slope, _) = linear_coeff(arg).ok_or("No symbolic integral for that yet")?;
+            if slope.abs() < 1e-12 {
+                return Err("No symbolic integral for that yet".into());
+            }
+            Ok(Expr::Div(
+                Box::new(Expr::Neg(Box::new(Expr::Call(
+                    Func::Ln,
+                    Box::new(Expr::Call(Func::Abs, Box::new(Expr::Call(Func::Cos, arg.clone())))),
+                )))),
+                Box::new(Expr::Num(slope)),
+            ))
+        }
+        Expr::Pow(base, exp)
+            if matches!(base.as_ref(), Expr::Call(Func::Sin | Func::Cos, _)) && integer_power(exp).is_some() =>
+        {
+            let power = integer_power(exp).unwrap();
+            let Expr::Call(func, arg) = base.as_ref() else {
+                return Err("No symbolic integral for that yet".into());
+            };
+            let (slope, _) = linear_coeff(arg).ok_or("No symbolic integral for that yet")?;
+            if slope.abs() < 1e-12 {
+                return Err("No symbolic integral for that yet".into());
+            }
+            integrate_trig_power(*func, arg, power, slope)
+        }
         _ => Err("No symbolic integral for that yet".into()),
     }
+}
+
+fn integer_power(expr: &Expr) -> Option<i32> {
+    let value = const_value(expr)?;
+    let rounded = value.round();
+    if (value - rounded).abs() > 1e-8 || !(-2.0..=12.0).contains(&rounded) {
+        return None;
+    }
+    let power = rounded as i32;
+    (power == -2 || (0..=12).contains(&power)).then_some(power)
+}
+
+fn integrate_trig_power(func: Func, arg: &Expr, power: i32, slope: f64) -> Result<Expr, String> {
+    let inner = integrate_trig_power_u(func, arg, power)?;
+    Ok(Expr::Div(Box::new(inner), Box::new(Expr::Num(slope))))
+}
+
+fn integrate_trig_power_u(func: Func, arg: &Expr, n: i32) -> Result<Expr, String> {
+    let num = |value: f64| Expr::Num(value);
+    let call = |kind: Func, inner: Expr| Expr::Call(kind, Box::new(inner));
+    match (func, n) {
+        (_, 0) => Ok(arg.clone()),
+        (Func::Sin, 1) => Ok(Expr::Neg(Box::new(call(Func::Cos, arg.clone())))),
+        (Func::Cos, 1) => Ok(call(Func::Sin, arg.clone())),
+        (Func::Sin, -2) => Ok(Expr::Neg(Box::new(call(Func::Cot, arg.clone())))),
+        (Func::Cos, -2) => Ok(call(Func::Tan, arg.clone())),
+        (Func::Sin, n) if n >= 2 => {
+            let width = n as f64;
+            let head = Expr::Neg(Box::new(Expr::Div(
+                Box::new(Expr::Mul(
+                    Box::new(Expr::Pow(
+                        Box::new(call(Func::Sin, arg.clone())),
+                        Box::new(num(width - 1.0)),
+                    )),
+                    Box::new(call(Func::Cos, arg.clone())),
+                )),
+                Box::new(num(width)),
+            )));
+            let rest = integrate_trig_power_u(Func::Sin, arg, n - 2)?;
+            Ok(Expr::Add(
+                Box::new(head),
+                Box::new(Expr::Mul(Box::new(num((width - 1.0) / width)), Box::new(rest))),
+            ))
+        }
+        (Func::Cos, n) if n >= 2 => {
+            let width = n as f64;
+            let head = Expr::Div(
+                Box::new(Expr::Mul(
+                    Box::new(call(Func::Sin, arg.clone())),
+                    Box::new(Expr::Pow(
+                        Box::new(call(Func::Cos, arg.clone())),
+                        Box::new(num(width - 1.0)),
+                    )),
+                )),
+                Box::new(num(width)),
+            );
+            let rest = integrate_trig_power_u(Func::Cos, arg, n - 2)?;
+            Ok(Expr::Add(
+                Box::new(head),
+                Box::new(Expr::Mul(Box::new(num((width - 1.0) / width)), Box::new(rest))),
+            ))
+        }
+        _ => Err("No symbolic integral for that yet".into()),
+    }
+}
+
+fn antiderivative(expr: &Expr) -> Expr {
+    match integrate(expr) {
+        Ok(integrated) => simplify(integrated),
+        Err(_) => Expr::NInt {
+            body: Box::new(expr.clone()),
+            lower: Box::new(Expr::Num(0.0)),
+            upper: Box::new(Expr::Var),
+        },
+    }
+}
+
+fn definite_value(integrand: &Expr, integrated: &Expr, low: f64, high: f64) -> Result<f64, String> {
+    if matches!(integrated, Expr::NInt { .. }) {
+        return numeric_integral(integrand, low, high, &[]);
+    }
+    let value = eval(integrated, Some(high))? - eval(integrated, Some(low))?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        numeric_integral(integrand, low, high, &[])
+    }
+}
+
+fn subst_x(expr: &Expr, replacement: &Expr) -> Expr {
+    if matches!(replacement, Expr::Var) {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Var => replacement.clone(),
+        Expr::Num(value) => Expr::Num(*value),
+        Expr::Index(name) => Expr::Index(name.clone()),
+        Expr::Neg(inner) => Expr::Neg(Box::new(subst_x(inner, replacement))),
+        Expr::Add(left, right) => Expr::Add(Box::new(subst_x(left, replacement)), Box::new(subst_x(right, replacement))),
+        Expr::Sub(left, right) => Expr::Sub(Box::new(subst_x(left, replacement)), Box::new(subst_x(right, replacement))),
+        Expr::Mul(left, right) => Expr::Mul(Box::new(subst_x(left, replacement)), Box::new(subst_x(right, replacement))),
+        Expr::Div(left, right) => Expr::Div(Box::new(subst_x(left, replacement)), Box::new(subst_x(right, replacement))),
+        Expr::Pow(left, right) => Expr::Pow(Box::new(subst_x(left, replacement)), Box::new(subst_x(right, replacement))),
+        Expr::Call(func, arg) => Expr::Call(*func, Box::new(subst_x(arg, replacement))),
+        Expr::Call2(func, left, right) => {
+            Expr::Call2(*func, Box::new(subst_x(left, replacement)), Box::new(subst_x(right, replacement)))
+        }
+        Expr::NInt { body, lower, upper } => Expr::NInt {
+            body: body.clone(),
+            lower: Box::new(subst_x(lower, replacement)),
+            upper: Box::new(subst_x(upper, replacement)),
+        },
+        Expr::Sum { var, lower, upper, body } => Expr::Sum {
+            var: var.clone(),
+            lower: Box::new(subst_x(lower, replacement)),
+            upper: Box::new(subst_x(upper, replacement)),
+            body: if var == "x" { body.clone() } else { Box::new(subst_x(body, replacement)) },
+        },
+        Expr::Prod { var, lower, upper, body } => Expr::Prod {
+            var: var.clone(),
+            lower: Box::new(subst_x(lower, replacement)),
+            upper: Box::new(subst_x(upper, replacement)),
+            body: if var == "x" { body.clone() } else { Box::new(subst_x(body, replacement)) },
+        },
+        Expr::Limit { var, target, body } => Expr::Limit {
+            var: var.clone(),
+            target: Box::new(subst_x(target, replacement)),
+            body: if var == "x" { body.clone() } else { Box::new(subst_x(body, replacement)) },
+        },
+    }
+}
+
+fn differentiate_bin(func: Bin, left: &Expr, right: &Expr) -> Expr {
+    if !left.uses_x() && !right.uses_x() {
+        return Expr::Num(0.0);
+    }
+    match func {
+        Bin::Min => {
+            let sum = Expr::Add(Box::new(left.clone()), Box::new(right.clone()));
+            let gap = Expr::Call(
+                Func::Abs,
+                Box::new(Expr::Sub(Box::new(left.clone()), Box::new(right.clone()))),
+            );
+            differentiate(&Expr::Div(
+                Box::new(Expr::Sub(Box::new(sum), Box::new(gap))),
+                Box::new(Expr::Num(2.0)),
+            ))
+        }
+        Bin::Max => {
+            let sum = Expr::Add(Box::new(left.clone()), Box::new(right.clone()));
+            let gap = Expr::Call(
+                Func::Abs,
+                Box::new(Expr::Sub(Box::new(left.clone()), Box::new(right.clone()))),
+            );
+            differentiate(&Expr::Div(
+                Box::new(Expr::Add(Box::new(sum), Box::new(gap))),
+                Box::new(Expr::Num(2.0)),
+            ))
+        }
+        Bin::Ncr => {
+            let call = Expr::Call2(Bin::Ncr, Box::new(left.clone()), Box::new(right.clone()));
+            let factor = digamma_delta(left, right);
+            Expr::Mul(Box::new(call), Box::new(factor))
+        }
+        _ => Expr::Num(0.0),
+    }
+}
+
+fn digamma_delta(n: &Expr, k: &Expr) -> Expr {
+    let plus = |expr: Expr| Expr::Add(Box::new(expr), Box::new(Expr::Num(1.0)));
+    let digamma = |expr: Expr| Expr::Call(Func::Digamma, Box::new(expr));
+    let dn = differentiate(n);
+    let dk = differentiate(k);
+    let d_gap = Expr::Sub(Box::new(dn.clone()), Box::new(dk.clone()));
+    Expr::Sub(
+        Box::new(Expr::Sub(
+            Box::new(Expr::Mul(Box::new(digamma(plus(n.clone()))), Box::new(dn))),
+            Box::new(Expr::Mul(Box::new(digamma(plus(k.clone()))), Box::new(dk))),
+        )),
+        Box::new(Expr::Mul(
+            Box::new(digamma(plus(Expr::Sub(Box::new(n.clone()), Box::new(k.clone()))))),
+            Box::new(d_gap),
+        )),
+    )
+}
+
+fn sample_at(expr: &Expr, x: f64, locals: &[(&str, f64)]) -> f64 {
+    match eval_in(expr, Some(x), locals) {
+        Ok(value) if value.is_finite() => value,
+        _ => f64::NAN,
+    }
+}
+
+fn sample_near(expr: &Expr, x: f64, toward: f64, locals: &[(&str, f64)]) -> f64 {
+    let value = sample_at(expr, x, locals);
+    if value.is_finite() {
+        return value;
+    }
+    let step = (toward - x).abs().max(1e-4) * 1e-4;
+    let nudged = if toward >= x { x + step } else { x - step };
+    sample_at(expr, nudged, locals)
+}
+
+fn panel_integral(expr: &Expr, a: f64, b: f64, locals: &[(&str, f64)]) -> f64 {
+    if !a.is_finite() || !b.is_finite() || (b - a).abs() < 1e-15 {
+        return 0.0;
+    }
+    let mid = 0.5 * (a + b);
+    let left = sample_near(expr, a, mid, locals);
+    let right = sample_near(expr, b, mid, locals);
+    let center = sample_at(expr, mid, locals);
+    if ![left, right, center].iter().all(|value| value.is_finite()) {
+        return f64::NAN;
+    }
+    (b - a) / 6.0 * (left + 4.0 * center + right)
+}
+
+fn adaptive_integral(expr: &Expr, a: f64, b: f64, eps: f64, depth: u32, locals: &[(&str, f64)]) -> f64 {
+    if !a.is_finite() || !b.is_finite() || (b - a).abs() < 1e-15 {
+        return 0.0;
+    }
+    let mid = 0.5 * (a + b);
+    let left = panel_integral(expr, a, mid, locals);
+    let right = panel_integral(expr, mid, b, locals);
+    let whole = panel_integral(expr, a, b, locals);
+    if ![left, right, whole].iter().all(|value| value.is_finite()) {
+        return f64::NAN;
+    }
+    let delta = left + right - whole;
+    if depth == 0 || delta.abs() <= 15.0 * eps {
+        return left + right + delta / 15.0;
+    }
+    adaptive_integral(expr, a, mid, eps * 0.5, depth - 1, locals)
+        + adaptive_integral(expr, mid, b, eps * 0.5, depth - 1, locals)
+}
+
+fn numeric_integral(expr: &Expr, a: f64, b: f64, locals: &[(&str, f64)]) -> Result<f64, String> {
+    if !a.is_finite() || !b.is_finite() {
+        return Err("That integral is undefined".into());
+    }
+    if (b - a).abs() < 1e-14 {
+        return Ok(0.0);
+    }
+    let span = (b - a).abs();
+    let eps = (1e-7 * (1.0 + span)).max(1e-9);
+    let value = adaptive_integral(expr, a, b, eps, 12, locals);
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("That integral did not converge".into())
+    }
+}
+
+fn segment_integral(expr: &Expr, a: f64, b: f64, locals: &[(&str, f64)]) -> f64 {
+    let mid = 0.5 * (a + b);
+    let left = panel_integral(expr, a, mid, locals);
+    let right = panel_integral(expr, mid, b, locals);
+    if left.is_finite() && right.is_finite() {
+        left + right
+    } else {
+        f64::NAN
+    }
+}
+
+fn sample_running(
+    expr: &Expr,
+    x_min: f64,
+    x_max: f64,
+    samples: usize,
+    locals: &[(&str, f64)],
+) -> Option<Vec<(f64, f64)>> {
+    let Expr::NInt { body, lower, upper } = expr else {
+        return None;
+    };
+    if !matches!(upper.as_ref(), Expr::Var) || lower.uses_x() {
+        return None;
+    }
+    let origin = eval_in(lower, None, locals).ok()?;
+    if !origin.is_finite() {
+        return None;
+    }
+    let samples = samples.clamp(2, 2000);
+    let xs = (0..samples)
+        .map(|index| {
+            let t = index as f64 / (samples as f64 - 1.0);
+            x_min + (x_max - x_min) * t
+        })
+        .collect::<Vec<_>>();
+    let mut prefix: Vec<f64> = vec![0.0; samples];
+    for index in 1..samples {
+        let piece = segment_integral(body, xs[index - 1], xs[index], locals);
+        prefix[index] = if piece.is_finite() && prefix[index - 1].is_finite() {
+            prefix[index - 1] + piece
+        } else {
+            f64::NAN
+        };
+    }
+    let base = numeric_integral(body, x_min, origin, locals).unwrap_or(f64::NAN);
+    Some(
+        xs.into_iter()
+            .enumerate()
+            .map(|(index, x)| {
+                let y = if prefix[index].is_finite() && base.is_finite() {
+                    prefix[index] - base
+                } else {
+                    f64::NAN
+                };
+                (x, y)
+            })
+            .collect(),
+    )
+}
+
+const BIG_BASE: u64 = 1_000_000_000;
+
+struct BigInt {
+    neg: bool,
+    limbs: Vec<u32>,
+}
+
+impl BigInt {
+    fn zero() -> Self {
+        Self { neg: false, limbs: Vec::new() }
+    }
+
+    fn one() -> Self {
+        Self { neg: false, limbs: vec![1] }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn trim(&mut self) {
+        while self.limbs.last().is_some_and(|limb| *limb == 0) {
+            self.limbs.pop();
+        }
+        if self.limbs.is_empty() {
+            self.neg = false;
+        }
+    }
+
+    fn mul_u64(&self, factor: u64) -> Self {
+        if factor == 0 || self.is_zero() {
+            return Self::zero();
+        }
+        let mut limbs = Vec::with_capacity(self.limbs.len() + 2);
+        let mut carry = 0u64;
+        for limb in &self.limbs {
+            let prod = u64::from(*limb) * factor + carry;
+            limbs.push((prod % BIG_BASE) as u32);
+            carry = prod / BIG_BASE;
+        }
+        while carry > 0 {
+            limbs.push((carry % BIG_BASE) as u32);
+            carry /= BIG_BASE;
+        }
+        Self { neg: self.neg, limbs }
+    }
+
+    fn div_exact_u64(&self, divisor: u64) -> Self {
+        let mut limbs = vec![0u32; self.limbs.len()];
+        let mut rem = 0u64;
+        for index in (0..self.limbs.len()).rev() {
+            let cur = rem * BIG_BASE + u64::from(self.limbs[index]);
+            limbs[index] = (cur / divisor) as u32;
+            rem = cur % divisor;
+        }
+        let mut out = Self { neg: self.neg, limbs };
+        out.trim();
+        out
+    }
+}
+
+impl std::fmt::Display for BigInt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.limbs.is_empty() {
+            return formatter.write_str("0");
+        }
+        if self.neg {
+            formatter.write_str("-")?;
+        }
+        write!(formatter, "{}", self.limbs.last().copied().unwrap_or(0))?;
+        for limb in self.limbs.iter().rev().skip(1) {
+            write!(formatter, "{limb:09}")?;
+        }
+        Ok(())
+    }
+}
+
+fn binom_digits(n: u64, k: u64) -> String {
+    if k > n {
+        return "0".into();
+    }
+    let k = k.min(n - k);
+    let mut acc = BigInt::one();
+    for step in 1..=k {
+        acc = acc.mul_u64(n - k + step).div_exact_u64(step);
+    }
+    acc.to_string()
+}
+
+fn npr_digits(n: u64, k: u64) -> String {
+    if k > n {
+        return "0".into();
+    }
+    let mut acc = BigInt::one();
+    for step in 0..k {
+        acc = acc.mul_u64(n - step);
+    }
+    acc.to_string()
+}
+
+fn whole_u64(expr: &Expr) -> Option<u64> {
+    let Expr::Num(value) = expr else {
+        return None;
+    };
+    if !value.is_finite() || *value < 0.0 || *value > 5_000.0 {
+        return None;
+    }
+    let rounded = value.round();
+    ((rounded - value).abs() <= 1e-8).then_some(rounded as u64)
+}
+
+fn exact_integer_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Call2(Bin::Ncr, left, right) => Some(binom_digits(whole_u64(left)?, whole_u64(right)?)),
+        Expr::Call2(Bin::Npr, left, right) => Some(npr_digits(whole_u64(left)?, whole_u64(right)?)),
+        _ => None,
+    }
+}
+
+fn apply_bin(func: Bin, left: f64, right: f64) -> Result<f64, String> {
+    if !left.is_finite() || !right.is_finite() {
+        return Err("That value is undefined".into());
+    }
+    let value = match func {
+        Bin::Ncr => binom_f64(left, right),
+        Bin::Npr => npr_f64(left, right),
+        Bin::Min => left.min(right),
+        Bin::Max => left.max(right),
+        Bin::Gcd => gcd_f64(left, right)?,
+        Bin::Lcm => lcm_f64(left, right)?,
+        Bin::Mod => {
+            if right == 0.0 {
+                return Err("Division by zero".into());
+            }
+            left - right * (left / right).floor()
+        }
+        Bin::Atan2 => left.atan2(right),
+    };
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("That value is undefined".into())
+    }
+}
+
+fn binom_f64(n: f64, k: f64) -> f64 {
+    if let (Some(n), Some(k)) = (near_u64(n), near_u64(k)) {
+        if k > n {
+            return 0.0;
+        }
+        let k = k.min(n - k);
+        let mut result = 1.0;
+        for step in 1..=k {
+            result *= (n - k + step) as f64 / step as f64;
+        }
+        return result;
+    }
+    gamma_ratio(n + 1.0, k + 1.0, n - k + 1.0)
+}
+
+fn npr_f64(n: f64, k: f64) -> f64 {
+    if let (Some(n), Some(k)) = (near_u64(n), near_u64(k)) {
+        if k > n {
+            return 0.0;
+        }
+        let mut result = 1.0;
+        for step in 0..k {
+            result *= (n - step) as f64;
+        }
+        return result;
+    }
+    gamma_ratio(n + 1.0, 1.0, n - k + 1.0)
+}
+
+fn gamma_ratio(numer: f64, left: f64, right: f64) -> f64 {
+    if numer <= 0.0 || left <= 0.0 || right <= 0.0 {
+        return f64::NAN;
+    }
+    (ln_gamma(numer) - ln_gamma(left) - ln_gamma(right)).exp()
+}
+
+fn near_u64(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 || value > 1_000_000.0 {
+        return None;
+    }
+    let rounded = value.round();
+    ((rounded - value).abs() <= 1e-8).then_some(rounded as u64)
+}
+
+fn near_i64(value: f64) -> Result<i64, String> {
+    if !value.is_finite() || value.abs() > 1e15 {
+        return Err("That function needs integers".into());
+    }
+    let rounded = value.round();
+    if (value - rounded).abs() > 1e-6 {
+        return Err("That function needs integers".into());
+    }
+    Ok(rounded as i64)
+}
+
+fn gcd_i64(mut left: i64, mut right: i64) -> i64 {
+    left = left.abs();
+    right = right.abs();
+    while right != 0 {
+        let next = left % right;
+        left = right;
+        right = next;
+    }
+    left
+}
+
+fn gcd_f64(left: f64, right: f64) -> Result<f64, String> {
+    Ok(gcd_i64(near_i64(left)?, near_i64(right)?) as f64)
+}
+
+fn lcm_f64(left: f64, right: f64) -> Result<f64, String> {
+    let left = near_i64(left)?;
+    let right = near_i64(right)?;
+    if left == 0 || right == 0 {
+        return Ok(0.0);
+    }
+    let gcd = gcd_i64(left, right);
+    Ok((left / gcd).abs() as f64 * right.abs() as f64)
 }
 
 fn linear_coeff(expr: &Expr) -> Option<(f64, f64)> {
@@ -1452,6 +2090,27 @@ fn rewrite_once(expr: Expr) -> (Expr, bool) {
             let (arg, changed) = rewrite_once(*arg);
             (Expr::Call(func, Box::new(arg)), changed)
         }
+        Expr::Call2(func, left, right) => {
+            let (left, left_changed) = rewrite_once(*left);
+            let (right, right_changed) = rewrite_once(*right);
+            (
+                Expr::Call2(func, Box::new(left), Box::new(right)),
+                left_changed || right_changed,
+            )
+        }
+        Expr::NInt { body, lower, upper } => {
+            let (body, body_changed) = rewrite_once(*body);
+            let (lower, lower_changed) = rewrite_once(*lower);
+            let (upper, upper_changed) = rewrite_once(*upper);
+            (
+                Expr::NInt {
+                    body: Box::new(body),
+                    lower: Box::new(lower),
+                    upper: Box::new(upper),
+                },
+                body_changed || lower_changed || upper_changed,
+            )
+        }
     };
     let (rewritten, local) = rewrite_local(expr);
     (rewritten, child_changed || local)
@@ -1541,6 +2200,18 @@ fn expr_to_source(expr: &Expr) -> String {
         Expr::Div(left, right) => format!("({}/{})", expr_to_source(left), expr_to_source(right)),
         Expr::Pow(left, right) => format!("({}^({}))", expr_to_source(left), expr_to_source(right)),
         Expr::Call(func, arg) => format!("{}({})", func.source_name(), expr_to_source(arg)),
+        Expr::Call2(func, left, right) => format!(
+            "{}({},{})",
+            func.source_name(),
+            expr_to_source(left),
+            expr_to_source(right)
+        ),
+        Expr::NInt { body, lower, upper } => format!(
+            "nintegrate(({}),{},{})",
+            expr_to_source(body),
+            expr_to_source(lower),
+            expr_to_source(upper)
+        ),
         Expr::Index(name) => name.clone(),
         Expr::Sum { var, lower, upper, body } => format!(
             "sum_{{{var}={}}}^{{{}}} ({})",
@@ -1573,6 +2244,18 @@ fn expr_to_plain(expr: &Expr) -> String {
         Expr::Div(left, right) => format!("{}/{}", plain_atom(left), plain_atom(right)),
         Expr::Pow(left, right) => format!("{}^{}", plain_atom(left), expr_to_plain(right)),
         Expr::Call(func, arg) => format!("{}({})", func.source_name(), expr_to_plain(arg)),
+        Expr::Call2(func, left, right) => format!(
+            "{}({}, {})",
+            func.source_name(),
+            expr_to_plain(left),
+            expr_to_plain(right)
+        ),
+        Expr::NInt { body, lower, upper } => format!(
+            "nintegrate({}, {}, {})",
+            expr_to_plain(body),
+            expr_to_plain(lower),
+            expr_to_plain(upper)
+        ),
         Expr::Index(name) => name.clone(),
         Expr::Sum { var, lower, upper, body } => format!(
             "sum_{{{var}={}}}^{{{}}} {}",
@@ -1594,7 +2277,9 @@ fn expr_to_plain(expr: &Expr) -> String {
 
 fn plain_atom(expr: &Expr) -> String {
     match expr {
-        Expr::Num(_) | Expr::Var | Expr::Index(_) | Expr::Call(_, _) | Expr::Neg(_) => expr_to_plain(expr),
+        Expr::Num(_) | Expr::Var | Expr::Index(_) | Expr::Call(_, _) | Expr::Call2(_, _, _) | Expr::NInt { .. } | Expr::Neg(_) => {
+            expr_to_plain(expr)
+        }
         _ => format!("({})", expr_to_plain(expr)),
     }
 }
@@ -1683,26 +2368,18 @@ fn strip_leading_commands(input: &str) -> String {
 fn rewrite_function_powers(input: &str) -> String {
     let mut out = String::new();
     let mut index = 0usize;
-    let mut depth = 0i32;
     while index < input.len() {
         let ch = input[index..].chars().next().unwrap();
-        if depth == 0 {
-            if let Some((func, exponent, arg, next)) = match_func_power(input, index) {
-                out.push('(');
-                out.push_str(&func);
-                out.push('(');
-                out.push_str(&arg);
-                out.push_str("))^(");
-                out.push_str(&exponent);
-                out.push(')');
-                index = next;
-                continue;
-            }
-        }
-        if ch == '(' {
-            depth += 1;
-        } else if ch == ')' {
-            depth -= 1;
+        if let Some((func, exponent, arg, next)) = match_func_power(input, index) {
+            out.push('(');
+            out.push_str(&func);
+            out.push('(');
+            out.push_str(&arg);
+            out.push_str("))^(");
+            out.push_str(&exponent);
+            out.push(')');
+            index = next;
+            continue;
         }
         out.push(ch);
         index += ch.len_utf8();
@@ -2111,7 +2788,12 @@ pub fn looks_like_math(input: &str) -> bool {
     {
         return true;
     }
-    for name in FUNC_NAMES.iter().map(|(name, _)| *name).chain(["sum", "prod", "product", "lim", "limit"]) {
+    for name in FUNC_NAMES
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(BIN_NAMES.iter().map(|(name, _)| *name))
+        .chain(["sum", "prod", "product", "lim", "limit", "nintegrate"])
+    {
         if let Some(rest) = lower.strip_prefix(name) {
             if rest.is_empty() || rest == "x" || rest.starts_with(['(', ' ', '_']) {
                 return true;
@@ -2123,7 +2805,7 @@ pub fn looks_like_math(input: &str) -> bool {
             || ch.is_whitespace()
             || matches!(
                 ch,
-                '+' | '-' | '*' | '/' | '^' | '(' | ')' | '.' | '=' | ';' | '×' | '÷' | 'π' | '!' | '_' | '{' | '}' | '>'
+                '+' | '-' | '*' | '/' | '^' | '(' | ')' | '.' | '=' | ';' | ',' | '×' | '÷' | 'π' | '!' | '_' | '{' | '}' | '>'
             )
     });
     if !allowed {
@@ -2339,6 +3021,12 @@ impl<'a> Parser<'a> {
                 let arg = self.parse_applied_argument(&name)?;
                 return Ok(Expr::Pow(Box::new(Expr::Num(E)), Box::new(arg)));
             }
+            if lower == "nintegrate" {
+                return self.parse_nintegrate();
+            }
+            if let Some(bin) = bin_from_name(&lower) {
+                return self.parse_bin(bin, &name);
+            }
             if let Some(func) = Func::from_name(&lower) {
                 return self.parse_applied_call(func, &name);
             }
@@ -2488,6 +3176,73 @@ impl<'a> Parser<'a> {
         false
     }
 
+    fn parse_nintegrate(&mut self) -> Result<Expr, String> {
+        self.skip_ws();
+        if !self.eat_char('(') {
+            return Err("Write nintegrate(f, a, b)".into());
+        }
+        let body = self.parse_expr()?;
+        self.skip_ws();
+        if !self.eat_char(',') {
+            return Err("Write nintegrate(f, a, b)".into());
+        }
+        let lower = self.parse_expr()?;
+        self.skip_ws();
+        if !self.eat_char(',') {
+            return Err("Write nintegrate(f, a, b)".into());
+        }
+        let upper = self.parse_expr()?;
+        self.skip_ws();
+        if !self.eat_char(')') {
+            return Err("Expected ')'".into());
+        }
+        Ok(Expr::NInt {
+            body: Box::new(body),
+            lower: Box::new(lower),
+            upper: Box::new(upper),
+        })
+    }
+
+    fn parse_bin(&mut self, func: Bin, name: &str) -> Result<Expr, String> {
+        self.skip_ws();
+        if !self.eat_char('(') {
+            return Err(format!("Write {name}(a, b)"));
+        }
+        let mut args = vec![self.parse_expr()?];
+        loop {
+            self.skip_ws();
+            if !self.eat_char(',') {
+                break;
+            }
+            args.push(self.parse_expr()?);
+        }
+        self.skip_ws();
+        if !self.eat_char(')') {
+            return Err("Expected ')'".into());
+        }
+        if args.len() < 2 {
+            return Err(format!("Write {name}(a, b)"));
+        }
+        match func {
+            Bin::Min | Bin::Max => {
+                let mut args = args.into_iter();
+                let first = args.next().unwrap();
+                let second = args.next().unwrap();
+                let mut expr = Expr::Call2(func, Box::new(first), Box::new(second));
+                for extra in args {
+                    expr = Expr::Call2(func, Box::new(expr), Box::new(extra));
+                }
+                Ok(expr)
+            }
+            _ => {
+                if args.len() != 2 {
+                    return Err(format!("Write {name}(a, b)"));
+                }
+                Ok(Expr::Call2(func, Box::new(args.remove(0)), Box::new(args.remove(0))))
+            }
+        }
+    }
+
     fn parse_applied_call(&mut self, func: Func, name: &str) -> Result<Expr, String> {
         Ok(Expr::Call(func, Box::new(self.parse_applied_argument(name)?)))
     }
@@ -2606,6 +3361,14 @@ fn eval_in(expr: &Expr, x: Option<f64>, locals: &[(&str, f64)]) -> Result<f64, S
         Expr::Div(a, b) => eval_in(a, x, locals)? / eval_in(b, x, locals)?,
         Expr::Pow(a, b) => eval_in(a, x, locals)?.powf(eval_in(b, x, locals)?),
         Expr::Call(func, arg) => func.apply(eval_in(arg, x, locals)?),
+        Expr::Call2(func, left, right) => {
+            return apply_bin(*func, eval_in(left, x, locals)?, eval_in(right, x, locals)?);
+        }
+        Expr::NInt { body, lower, upper } => {
+            let low = eval_in(lower, x, locals)?;
+            let high = eval_in(upper, x, locals)?;
+            return numeric_integral(body, low, high, locals);
+        }
         Expr::Sum { var, lower, upper, body } => {
             return fold_range(var, lower, upper, body, x, locals, true);
         }
@@ -2751,6 +3514,33 @@ fn gamma(z: f64) -> f64 {
     }
     let t = z + 7.5;
     (2.0 * PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * acc
+}
+
+fn ln_gamma(z: f64) -> f64 {
+    if !z.is_finite() || z <= 0.0 {
+        return f64::NAN;
+    }
+    if z < 0.5 {
+        return PI.ln() - (PI * z).sin().ln() - ln_gamma(1.0 - z);
+    }
+    let z = z - 1.0;
+    let coeffs = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    let mut acc = coeffs[0];
+    for (index, coeff) in coeffs.iter().enumerate().skip(1) {
+        acc += coeff / (z + index as f64);
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + acc.ln()
 }
 
 fn digamma(mut x: f64) -> f64 {
@@ -2973,6 +3763,24 @@ fn latex_prec(expr: &Expr, min_prec: u8) -> String {
         ),
         Expr::Index(name) => (6, name.clone()),
         Expr::Call(func, arg) => (6, call_latex(*func, arg)),
+        Expr::Call2(func, left, right) => (
+            6,
+            format!(
+                "\\operatorname{{{}}}\\left({},{}\\right)",
+                func.source_name(),
+                latex_prec(left, 0),
+                latex_prec(right, 0)
+            ),
+        ),
+        Expr::NInt { body, lower, upper } => (
+            2,
+            format!(
+                "\\int_{{{}}}^{{{}}} {}\\,dx",
+                latex_prec(lower, 0),
+                latex_prec(upper, 0),
+                latex_operand(body)
+            ),
+        ),
         Expr::Sum { var, lower, upper, body } => (
             2,
             format!(
@@ -3215,9 +4023,14 @@ fn polynomial(expr: &Expr) -> Option<Vec<f64>> {
             }
             poly_pow(&polynomial(base)?, rounded as u32)
         }
-        Expr::Call(_, _) | Expr::Num(_) | Expr::Index(_) | Expr::Sum { .. } | Expr::Prod { .. } | Expr::Limit { .. } => {
-            None
-        }
+        Expr::Call(_, _)
+        | Expr::Call2(_, _, _)
+        | Expr::NInt { .. }
+        | Expr::Num(_)
+        | Expr::Index(_)
+        | Expr::Sum { .. }
+        | Expr::Prod { .. }
+        | Expr::Limit { .. } => None,
     }
 }
 
@@ -3355,6 +4168,9 @@ pub fn sample_expr(expr: &Expr, x_min: f64, x_max: f64, samples: usize) -> Vec<V
         return Vec::new();
     }
     let samples = samples.clamp(2, 2000);
+    if let Some(points) = sample_running(expr, x_min, x_max, samples, &[]) {
+        return split_on_discontinuity(&points);
+    }
     let mut points = Vec::with_capacity(samples);
     for index in 0..samples {
         let t = index as f64 / (samples as f64 - 1.0);
@@ -3421,6 +4237,14 @@ pub fn format_value(value: f64) -> String {
 
 fn in_degrees(expr: Expr) -> Expr {
     match expr {
+        Expr::Call2(func, left, right) => {
+            Expr::Call2(func, Box::new(in_degrees(*left)), Box::new(in_degrees(*right)))
+        }
+        Expr::NInt { body, lower, upper } => Expr::NInt {
+            body: Box::new(in_degrees(*body)),
+            lower: Box::new(in_degrees(*lower)),
+            upper: Box::new(in_degrees(*upper)),
+        },
         Expr::Call(func, arg) => {
             let arg = Box::new(in_degrees(*arg));
             let scale = Expr::Div(Box::new(Expr::Num(PI)), Box::new(Expr::Num(180.0)));
@@ -3463,8 +4287,55 @@ fn in_degrees(expr: Expr) -> Expr {
 }
 
 fn prepare_expr(source: &str, names: &[String], degrees: bool) -> Result<Expr, String> {
+    if let Some(expr) = lowered_calculus(source, names, degrees)? {
+        return Ok(expr);
+    }
     let expr = parse_with_names(source, names)?;
     Ok(if degrees { in_degrees(expr) } else { expr })
+}
+
+fn lowered_calculus(input: &str, names: &[String], degrees: bool) -> Result<Option<Expr>, String> {
+    let normalized = wolfram_normalize(input);
+    if let Some(query) = parse_integral_query(&normalized)? {
+        let body = parse_with_names(&query.body, names)?;
+        let body = if degrees { in_degrees(body) } else { body };
+        let integrated = antiderivative(&body);
+        return match (query.lower, query.upper) {
+            (Some(lower), Some(upper)) => {
+                let low = eval_bound_prepared(&lower, names, degrees)?;
+                let high = eval_bound_prepared(&upper, names, degrees)?;
+                let value = definite_value(&body, &integrated, low, high)?;
+                Ok(Some(Expr::Num(value)))
+            }
+            (None, None) => Ok(Some(integrated)),
+            _ => Err("An integral with bounds needs both a lower and an upper limit".into()),
+        };
+    }
+    if let Some((order, body)) = parse_derivative_body(&normalized)? {
+        let mut derived = parse_with_names(&body, names)?;
+        if degrees {
+            derived = in_degrees(derived);
+        }
+        for _ in 0..order {
+            derived = differentiate(&derived);
+        }
+        return Ok(Some(simplify(derived)));
+    }
+    Ok(None)
+}
+
+fn eval_bound_prepared(source: &str, names: &[String], degrees: bool) -> Result<f64, String> {
+    let expr = parse_with_names(source, names)?;
+    let expr = if degrees { in_degrees(expr) } else { expr };
+    if expr.uses_x() {
+        return Err("Integral bounds should be constants".into());
+    }
+    let value = eval(&expr, None)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("That bound is undefined".into())
+    }
 }
 
 fn split_top(input: &str, op: char) -> Vec<String> {
@@ -3570,6 +4441,28 @@ fn sample_prepared(
         return Vec::new();
     }
     let samples = samples.clamp(2, 2000);
+    if let Some(points) = sample_running(expr, x_min, x_max, samples, locals) {
+        let masked = points
+            .into_iter()
+            .map(|(x, y)| {
+                let y = if y.is_finite() {
+                    if let Some(domain) = domain.filter(|item| !item.trim().is_empty()) {
+                        if relation_holds(domain, names, locals, Some(x), degrees) {
+                            y
+                        } else {
+                            f64::NAN
+                        }
+                    } else {
+                        y
+                    }
+                } else {
+                    y
+                };
+                (x, y)
+            })
+            .collect::<Vec<_>>();
+        return to_lines(split_on_discontinuity(&masked));
+    }
     let mut points = Vec::with_capacity(samples);
     for index in 0..samples {
         let t = index as f64 / (samples as f64 - 1.0);
@@ -3979,6 +4872,21 @@ fn eval_c(expr: &Expr, x: Option<f64>, locals: &[(&str, f64)]) -> Result<Cplx, S
         Expr::Div(left, right) => eval_c(left, x, locals)?.div(eval_c(right, x, locals)?),
         Expr::Pow(base, exp) => c_pow(eval_c(base, x, locals)?, eval_c(exp, x, locals)?),
         Expr::Call(func, arg) => call_c(*func, eval_c(arg, x, locals)?)?,
+        Expr::Call2(func, left, right) => {
+            let left = eval_c(left, x, locals)?;
+            let right = eval_c(right, x, locals)?;
+            if left.im.abs() > 1e-9 || right.im.abs() > 1e-9 {
+                return Err("That function needs real arguments".into());
+            }
+            Cplx::real(apply_bin(*func, left.re, right.re)?)
+        }
+        Expr::NInt { .. } => {
+            let value = eval_in(expr, x, locals)?;
+            if !value.is_finite() {
+                return Err("That integral is undefined".into());
+            }
+            Cplx::real(value)
+        }
         Expr::Sum { var, lower, upper, body } => {
             return fold_c(var, lower, upper, body, x, locals, true);
         }
@@ -4079,6 +4987,9 @@ pub fn present_value(
             return Err("That value is undefined".into());
         }
         return Ok(format_complex(value, mode));
+    }
+    if let Some(text) = exact_integer_text(&expr) {
+        return Ok(text);
     }
     let value = eval_with(&expr, None, &locals)?;
     if !value.is_finite() {
@@ -4389,6 +5300,57 @@ mod tests {
         let bare = parse_math_input("int(sin(x)) dx").unwrap();
         let expr = parse_expression(&bare[0].expression).unwrap();
         approx(eval(&expr, Some(0.0)).unwrap(), -1.0);
+    }
+
+    #[test]
+    fn powers_large_choices_and_numeric_integrals() {
+        let fourth = parse_math_input("int(sin^4(x))dx").unwrap();
+        assert_eq!(fourth[0].result_label, "Integral");
+        let expr = parse_expression(&fourth[0].expression).unwrap();
+        let slope = simplify(differentiate(&expr));
+        for x in [0.3, 0.8, 1.4, 2.2] {
+            let actual = eval(&slope, Some(x)).unwrap();
+            let expected = x.sin().powi(4);
+            assert!((actual - expected).abs() < 1e-8, "{actual} != {expected} at {x}");
+        }
+        let quarter = parse_math_input("int(sin^4(x))dx from 0 to pi/2").unwrap();
+        approx(quarter[0].value.unwrap(), 3.0 * PI / 16.0);
+        let plotted = sample_job("function", "int(sin^4(x))dx", None, &[], 0.2, 1.2, -2.0, 2.0, 6, false);
+        let plotted_y = plotted
+            .iter()
+            .flatten()
+            .find(|point| (point[0] - 0.8).abs() < 1e-9)
+            .map(|point| point[1])
+            .expect("desk should plot the antiderivative");
+        approx(plotted_y, eval(&expr, Some(0.8)).unwrap());
+
+        let hard = parse_math_input("int(x^(e^2x))").unwrap();
+        assert!(hard[0].uses_x);
+        assert!(hard[0].note.as_deref().unwrap_or("").contains("Numerical"));
+        let expr = parse_expression(&hard[0].expression).unwrap();
+        let at_one = eval(&expr, Some(1.0)).unwrap();
+        assert!(at_one.is_finite() && at_one > 0.0, "{at_one}");
+
+        approx(value("nCr(5,2)"), 10.0);
+        approx(value("nPr(5,2)"), 20.0);
+        approx(value("nCr(250,2)"), 31125.0);
+        approx(value("min(3,1,2)"), 1.0);
+        approx(value("max(-4,2)"), 2.0);
+        approx(value("gcd(24,18)"), 6.0);
+        approx(value("lcm(4,6)"), 12.0);
+        approx(value("mod(7,3)"), 1.0);
+        let huge = parse_math_input("nCr(250,125)").unwrap();
+        assert_eq!(
+            huge[0].result_plain,
+            "91208366928185711600087718663295946582847985411225264672245111235434562752"
+        );
+        assert!(huge[0].value.unwrap().is_finite());
+        assert_eq!(
+            present_value("nCr(100,50)", &[], false, "decimal").unwrap(),
+            "100891344545564193334812497256"
+        );
+        assert!(looks_like_math("nCr(250,125)"));
+        assert!(looks_like_math("int(x^(e^2x))"));
     }
 
     #[test]
